@@ -6,7 +6,7 @@ use std::ffi::{c_char, c_void};
 
 const SKYDIMO_LOG_WARN: u32 = 3;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub struct NativeHost {
     host_ctx: *mut c_void,
     log: Option<HostLogFn>,

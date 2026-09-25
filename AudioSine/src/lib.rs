@@ -1,3 +1,5 @@
+mod timing;
+
 use std::ffi::{c_char, c_void};
 
 const SKYDIMO_NATIVE_C_ABI_VERSION: u32 = 3;
@@ -357,6 +359,7 @@ struct RenderContext<'a> {
 }
 
 struct AudioSineEffect {
+    clock: crate::timing::FrameClock,
     host: SkydimoHostApiV1,
     config: Config,
     width: usize,
@@ -376,6 +379,7 @@ struct AudioSineEffect {
 impl AudioSineEffect {
     fn new(host: SkydimoHostApiV1) -> Self {
         Self {
+            clock: crate::timing::FrameClock::default(),
             host,
             config: Config::default(),
             width: 0,
@@ -433,7 +437,8 @@ impl AudioSineEffect {
         }
     }
 
-    fn tick(&mut self, pixels: &mut [SkydimoRgb]) {
+    fn tick(&mut self, elapsed_seconds: f64, pixels: &mut [SkydimoRgb]) {
+        let dt = self.clock.delta(elapsed_seconds);
         if pixels.is_empty() {
             return;
         }
@@ -447,6 +452,14 @@ impl AudioSineEffect {
             pixels.fill(SkydimoRgb::default());
             return;
         };
+
+        self.x_time += self.config.speed * dt;
+        self.oscillation_time += self.config.oscillation * dt;
+        self.color_time = (self.color_time + self.config.color_change_speed * dt).rem_euclid(360.0);
+        if self.config.use_album_art {
+            self.palette_time =
+                (self.palette_time + self.config.color_change_speed * dt).rem_euclid(360.0);
+        }
 
         let width = self.width.max(1);
         let height = self.height.max(1);
@@ -487,13 +500,6 @@ impl AudioSineEffect {
             },
         );
 
-        self.x_time += self.config.speed / 60.0;
-        self.oscillation_time += self.config.oscillation / 60.0;
-        self.color_time = (self.color_time + self.config.color_change_speed / 60.0).rem_euclid(360.0);
-        if self.config.use_album_art {
-            self.palette_time =
-                (self.palette_time + self.config.color_change_speed / 60.0).rem_euclid(360.0);
-        }
     }
 
     fn refresh_album_palette(&mut self) {
@@ -667,7 +673,7 @@ unsafe extern "C" fn audiosine_update_params_json(
 
 unsafe extern "C" fn audiosine_tick(
     instance: *mut c_void,
-    _elapsed_seconds: f64,
+    elapsed_seconds: f64,
     buffer: *mut SkydimoRgb,
     len: usize,
 ) -> i32 {
@@ -681,7 +687,7 @@ unsafe extern "C" fn audiosine_tick(
         return 0;
     }
     let pixels = std::slice::from_raw_parts_mut(buffer, len);
-    effect.tick(pixels);
+    effect.tick(elapsed_seconds, pixels);
     0
 }
 

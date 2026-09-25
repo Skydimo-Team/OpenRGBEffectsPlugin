@@ -5,7 +5,8 @@ use crate::json;
 use crate::rng::FastRng;
 
 const AUDIO_BINS: usize = 256;
-const FPS: f32 = 60.0;
+const MAX_LIFETIME_SECONDS: f32 = 8.0;
+const FREQUENCY_COOLDOWN_SECONDS: f32 = 0.18;
 
 const PRESETS: &[&[&str]] = &[
     &[
@@ -50,7 +51,7 @@ impl AudioBubblesConfig {
             spawn_mode: 0,
             trigger: 30.0,
             max_bubbles: 8,
-            speed_mult: 1.0,
+            speed_mult: 100.0,
             max_expansion: 100.0,
             bubbles_thickness: 10.0,
         }
@@ -65,15 +66,18 @@ struct Bubble {
     cy: f32,
     progress: f32,
     speed: f32,
+    age: f32,
 }
 
 pub struct AudioBubblesEffect {
+    clock: crate::timing::FrameClock,
     host: NativeHost,
     config: AudioBubblesConfig,
     width: usize,
     height: usize,
     rng: FastRng,
     bubbles: Vec<Bubble>,
+    frequency_cooldown: [f32; AUDIO_BINS],
     indexed_fft: Vec<(f32, usize)>,
     colors_scratch: Vec<String>,
 }
@@ -81,12 +85,14 @@ pub struct AudioBubblesEffect {
 impl AudioBubblesEffect {
     pub fn new(host: NativeHost) -> Self {
         Self {
+            clock: crate::timing::FrameClock::default(),
             host,
             config: AudioBubblesConfig::new(),
             width: 1,
             height: 1,
             rng: FastRng::new(0x0B0B_B1E5),
             bubbles: Vec::with_capacity(32),
+            frequency_cooldown: [0.0; AUDIO_BINS],
             indexed_fft: Vec::with_capacity(AUDIO_BINS),
             colors_scratch: Vec::with_capacity(16),
         }
@@ -145,7 +151,8 @@ impl AudioBubblesEffect {
         }
     }
 
-    pub fn tick(&mut self, _elapsed_seconds: f64, pixels: &mut [SkydimoRgb]) -> i32 {
+    pub fn tick(&mut self, elapsed_seconds: f64, pixels: &mut [SkydimoRgb]) -> i32 {
+        let dt = self.clock.delta(elapsed_seconds);
         if pixels.is_empty() {
             return 0;
         }
@@ -158,6 +165,10 @@ impl AudioBubblesEffect {
             .min(AUDIO_BINS);
         let bins = &bins_buf[..bin_count];
 
+        self.expand_bubbles(dt);
+        self.cleanup_bubbles();
+        self.trigger_bubbles(bins);
+
         let width = self.width.max(1);
         let height = self.height.max(1);
         if height == 1 || width == 1 {
@@ -166,9 +177,6 @@ impl AudioBubblesEffect {
             self.render_matrix(pixels, width, height);
         }
 
-        self.expand_bubbles();
-        self.trigger_bubbles(bins);
-        self.cleanup_bubbles();
         0
     }
 
@@ -222,7 +230,7 @@ impl AudioBubblesEffect {
                 1.0
             };
 
-            if value <= 0.0 || progress_norm <= 0.0 {
+            if value <= 0.0 || progress_norm >= 1.0 {
                 continue;
             }
 
@@ -270,10 +278,14 @@ impl AudioBubblesEffect {
         }
     }
 
-    fn expand_bubbles(&mut self) {
+    fn expand_bubbles(&mut self, dt: f32) {
         let speed_mult = self.config.speed_mult;
+        for remaining in &mut self.frequency_cooldown {
+            *remaining = (*remaining - dt).max(0.0);
+        }
         for bubble in &mut self.bubbles {
-            bubble.progress += 0.1 * speed_mult * bubble.speed / FPS;
+            bubble.progress += 0.1 * speed_mult * bubble.speed * dt;
+            bubble.age += dt;
         }
     }
 
@@ -289,7 +301,7 @@ impl AudioBubblesEffect {
         let mut idx = 0usize;
         while idx < AUDIO_BINS {
             let amp = bins.get(idx).copied().unwrap_or(0.0);
-            if amp >= trigger_value {
+            if amp.is_finite() && amp >= trigger_value {
                 self.indexed_fft.push((amp, idx));
             }
             idx += avg_size;
@@ -303,7 +315,7 @@ impl AudioBubblesEffect {
                 break;
             }
             let (amp, freq_id) = self.indexed_fft[idx];
-            if self.freq_occupied(freq_id) {
+            if self.frequency_cooldown[freq_id] > 0.000001 {
                 continue;
             }
             self.init_bubble(freq_id, amp);
@@ -313,13 +325,17 @@ impl AudioBubblesEffect {
     fn init_bubble(&mut self, freq_id: usize, amp: f32) {
         let amp = amp.clamp(0.2, 0.8);
         let freq_pos = freq_id as f32 / AUDIO_BINS as f32;
-        let (cx, cy) = match self.config.spawn_mode {
+        let (cx, mut cy) = match self.config.spawn_mode {
             1 => (self.rng.next_unit(), 1.0 - freq_pos),
             2 => (freq_pos, self.rng.next_unit()),
             3 => (0.5, 0.5),
             _ => (self.rng.next_unit(), self.rng.next_unit()),
         };
+        if self.width == 1 || self.height == 1 {
+            cy = 0.0;
+        }
 
+        self.frequency_cooldown[freq_id] = FREQUENCY_COOLDOWN_SECONDS;
         self.bubbles.push(Bubble {
             freq_id,
             amp,
@@ -327,21 +343,105 @@ impl AudioBubblesEffect {
             cy,
             progress: 0.0,
             speed: 1.0 / amp,
+            age: 0.0,
         });
     }
 
     fn cleanup_bubbles(&mut self) {
         let max_expansion = self.config.max_expansion;
-        self.bubbles
-            .retain(|bubble| bubble.progress < max_expansion * bubble.amp);
-    }
-
-    fn freq_occupied(&self, freq_id: usize) -> bool {
-        self.bubbles.iter().any(|bubble| bubble.freq_id == freq_id)
+        let thickness = self.config.bubbles_thickness;
+        let (width, height) = if self.width == 1 || self.height == 1 {
+            (self.width.max(self.height) as f32, 1.0)
+        } else {
+            (self.width as f32, self.height as f32)
+        };
+        self.bubbles.retain(|bubble| {
+            let cx = width * bubble.cx;
+            let cy = height * bubble.cy;
+            let dx = cx.abs().max((width - 1.0 - cx).abs());
+            let dy = cy.abs().max((height - 1.0 - cy).abs());
+            let farthest_pixel = (dx * dx + dy * dy).sqrt();
+            // Beyond eight thicknesses, the inverse-cube tail rounds to black.
+            let visible_tail = 8.0 * 0.1 * thickness * bubble.amp;
+            bubble.age < MAX_LIFETIME_SECONDS
+                && bubble.progress < max_expansion * bubble.amp
+                && bubble.progress <= farthest_pixel + visible_tail
+        });
     }
 }
 
 fn preset_colors(index: usize) -> Vec<SkydimoRgb> {
     let preset = PRESETS.get(index).copied().unwrap_or(PRESETS[0]);
     preset.iter().map(|hex| hex_to_rgb(hex)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn effect() -> AudioBubblesEffect {
+        let mut effect = AudioBubblesEffect::new(NativeHost::default());
+        effect.resize(120, 1, 120);
+        effect.config.spawn_mode = 3;
+        effect
+    }
+
+    #[test]
+    fn default_bubble_moves_visibly_and_equally_across_frame_rates() {
+        for fps in [30, 60, 120] {
+            let mut effect = effect();
+            effect.init_bubble(8, 0.5);
+            for _ in 0..fps {
+                effect.expand_bubbles(1.0 / fps as f32);
+            }
+            assert!((effect.bubbles[0].progress - 20.0).abs() < 0.0001);
+        }
+    }
+
+    #[test]
+    fn a_frequency_can_retrigger_after_short_cooldown_while_previous_bubble_lives() {
+        let mut effect = effect();
+        let mut bins = [0.0; AUDIO_BINS];
+        bins[8] = 0.5;
+        effect.trigger_bubbles(&bins);
+        effect.expand_bubbles(0.1);
+        effect.trigger_bubbles(&bins);
+        assert_eq!(effect.bubbles.len(), 1);
+        effect.expand_bubbles(0.1);
+        effect.trigger_bubbles(&bins);
+        assert_eq!(effect.bubbles.len(), 2);
+    }
+
+    #[test]
+    fn offscreen_and_old_bubbles_release_capacity() {
+        let mut effect = effect();
+        effect.config.max_expansion = 1000.0;
+        effect.init_bubble(8, 0.8);
+        effect.bubbles[0].progress = 70.0;
+        effect.cleanup_bubbles();
+        assert!(effect.bubbles.is_empty());
+        effect.init_bubble(8, 0.8);
+        effect.config.speed_mult = 1.0;
+        effect.expand_bubbles(MAX_LIFETIME_SECONDS + 0.01);
+        effect.cleanup_bubbles();
+        assert!(effect.bubbles.is_empty());
+    }
+
+    #[test]
+    fn silence_and_nonfinite_bins_do_not_create_bubbles() {
+        let mut effect = effect();
+        let mut bins = [0.0; AUDIO_BINS];
+        bins[8] = f32::NAN;
+        bins[16] = f32::INFINITY;
+        effect.trigger_bubbles(&bins);
+        assert!(effect.bubbles.is_empty());
+    }
+
+    #[test]
+    fn a_new_bubble_is_visible_without_a_render_frame_delay() {
+        let mut effect = effect();
+        effect.init_bubble(8, 0.5);
+        let color = effect.get_color(60.0, 0.0, 120.0, 1.0);
+        assert!(color.r > 0 || color.g > 0 || color.b > 0);
+    }
 }

@@ -6,7 +6,7 @@ use crate::json;
 const AUDIO_BINS: usize = 256;
 const ALBUM_ART_SIZE: usize = 64;
 const FPS_REF: f32 = 60.0;
-const SILENT_TIMEOUT: u32 = 120;
+const SILENT_TIMEOUT_SECONDS: f32 = 2.0;
 const MAX_HISTORY: usize = 1024;
 
 #[derive(Clone, Copy)]
@@ -54,7 +54,7 @@ struct AudioSyncState {
     current_sat: f32,
     current_val: f32,
     palette_time: f32,
-    silent_timer: u32,
+    silent_timer: f32,
 }
 
 impl Default for AudioSyncState {
@@ -64,7 +64,7 @@ impl Default for AudioSyncState {
             current_sat: 255.0,
             current_val: 0.0,
             palette_time: 0.0,
-            silent_timer: 0,
+            silent_timer: 0.0,
         }
     }
 }
@@ -78,6 +78,7 @@ struct WeightedRgb {
 }
 
 pub struct AudioSyncEffect {
+    clock: crate::timing::FrameClock,
     host: NativeHost,
     config: AudioSyncConfig,
     state: AudioSyncState,
@@ -86,6 +87,8 @@ pub struct AudioSyncEffect {
     history: [SkydimoRgb; MAX_HISTORY],
     history_head: usize,
     history_len: usize,
+    history_phase: f64,
+    frame_color: SkydimoRgb,
     palette_checksum: Option<u64>,
     palette: Vec<WeightedRgb>,
     album_pixels: Vec<SkydimoRgb>,
@@ -98,6 +101,7 @@ pub struct AudioSyncEffect {
 impl AudioSyncEffect {
     pub fn new(host: NativeHost) -> Self {
         Self {
+            clock: crate::timing::FrameClock::default(),
             host,
             config: AudioSyncConfig::default(),
             state: AudioSyncState::default(),
@@ -106,6 +110,8 @@ impl AudioSyncEffect {
             history: [SkydimoRgb::default(); MAX_HISTORY],
             history_head: 0,
             history_len: 0,
+            history_phase: 0.0,
+            frame_color: SkydimoRgb::default(),
             palette_checksum: None,
             palette: Vec::with_capacity(8),
             album_pixels: Vec::new(),
@@ -193,6 +199,7 @@ impl AudioSyncEffect {
     }
 
     pub fn tick(&mut self, elapsed_seconds: f64, pixels: &mut [SkydimoRgb]) -> i32 {
+        let dt = self.clock.delta(elapsed_seconds);
         if pixels.is_empty() {
             return 0;
         }
@@ -211,22 +218,17 @@ impl AudioSyncEffect {
             return 0;
         }
 
-        let fps = if elapsed_seconds > 0.001 {
-            (1.0 / elapsed_seconds as f32).clamp(10.0, 240.0)
-        } else {
-            FPS_REF
-        };
-
         if self.config.use_album_art {
             self.refresh_album_palette();
         }
 
-        let max_idx = self.analyze_audio(bins, fps);
-        let frame_color = self.compute_frame_color(max_idx);
-        self.push_history(frame_color);
+        let max_idx = self.analyze_audio(bins, dt);
+        let frame_color = self.compute_frame_color(max_idx, dt);
+        self.advance_history(frame_color, dt);
 
         if self.config.use_album_art {
-            self.state.palette_time += self.config.fade_speed / fps;
+            self.state.palette_time =
+                (self.state.palette_time + self.config.fade_speed * dt).rem_euclid(360.0);
         }
 
         let width = self.width.max(1);
@@ -247,7 +249,7 @@ impl AudioSyncEffect {
         self.config.bandpass_max = max;
     }
 
-    fn analyze_audio(&mut self, bins: &[f32], fps: f32) -> Option<usize> {
+    fn analyze_audio(&mut self, bins: &[f32], dt: f32) -> Option<usize> {
         let bp_min = self.config.bandpass_min.min(AUDIO_BINS - 1);
         let bp_max = self.config.bandpass_max.min(AUDIO_BINS - 1);
         let mut max_idx = None;
@@ -255,8 +257,8 @@ impl AudioSyncEffect {
 
         for idx in bp_min..=bp_max {
             let value = bins.get(idx).copied().unwrap_or(0.0);
-            if value > max_value {
-                max_value = value;
+            if value.is_finite() && value > max_value {
+                max_value = value.clamp(0.0, 1.0);
                 max_idx = Some(idx);
             }
         }
@@ -265,10 +267,8 @@ impl AudioSyncEffect {
             let shifted = ((idx as i32 + self.config.hue_shift.floor() as i32).rem_euclid(256))
                 as usize;
             let immediate_hue = rainbow_hue(shifted);
-            let divisor = (1.0 - self.config.fade_speed / 100.0).max(0.01);
-            self.state.current_hue =
-                (self.state.current_hue + (immediate_hue - self.state.current_hue) / divisor / fps)
-                    .rem_euclid(360.0);
+            let tau = (1.0 - self.config.fade_speed / 100.0).max(0.01);
+            self.state.current_hue = smooth_hue(self.state.current_hue, immediate_hue, dt, tau);
 
             match self.config.saturation_mode {
                 1 => {
@@ -283,11 +283,10 @@ impl AudioSyncEffect {
             }
             self.state.current_val = max_value * 255.0;
         } else {
-            if self.state.current_sat > 1.0 {
-                self.state.current_sat -= 1.0 / (self.state.current_sat * fps);
-            }
-            if self.state.current_val > 1.0 {
-                self.state.current_val -= 1.0 / (self.state.current_val * fps);
+            let tau = (1.0 - self.config.fade_speed / 100.0).max(0.01);
+            self.state.current_val *= (-dt / tau).exp();
+            if self.state.current_val < 0.5 {
+                self.state.current_val = 0.0;
             }
         }
 
@@ -296,7 +295,7 @@ impl AudioSyncEffect {
         max_idx
     }
 
-    fn compute_frame_color(&mut self, max_idx: Option<usize>) -> SkydimoRgb {
+    fn compute_frame_color(&mut self, max_idx: Option<usize>, dt: f32) -> SkydimoRgb {
         let saturation = self.state.current_sat / 255.0;
         let value = self.state.current_val / 255.0;
         let mut rgb = if self.config.use_album_art && !self.palette.is_empty() {
@@ -314,18 +313,32 @@ impl AudioSyncEffect {
         };
 
         if rgb.r == 0 && rgb.g == 0 && rgb.b == 0 && self.config.silent_color {
-            self.state.silent_timer = self.state.silent_timer.saturating_add(1).min(SILENT_TIMEOUT);
-            let t = self.state.silent_timer as f32 / SILENT_TIMEOUT as f32;
+            self.state.silent_timer = (self.state.silent_timer + dt).min(SILENT_TIMEOUT_SECONDS);
+            let t = self.state.silent_timer / SILENT_TIMEOUT_SECONDS;
             rgb = SkydimoRgb {
                 r: to_u8(self.config.silent_color_value.r as f32 * t),
                 g: to_u8(self.config.silent_color_value.g as f32 * t),
                 b: to_u8(self.config.silent_color_value.b as f32 * t),
             };
         } else {
-            self.state.silent_timer = 0;
+            self.state.silent_timer = 0.0;
         }
 
         rgb
+    }
+
+    fn advance_history(&mut self, rgb: SkydimoRgb, dt: f32) {
+        self.frame_color = rgb;
+        if self.history_len == 0 {
+            self.push_history(rgb);
+        }
+        // Preserve the former 60 FPS appearance: one stored pixel per 1/60 second.
+        self.history_phase += f64::from(dt) * f64::from(FPS_REF);
+        let steps = (self.history_phase + 0.000001).floor() as usize;
+        self.history_phase = (self.history_phase - steps as f64).max(0.0);
+        for _ in 0..steps.min(MAX_HISTORY) {
+            self.push_history(rgb);
+        }
     }
 
     fn push_history(&mut self, rgb: SkydimoRgb) {
@@ -369,7 +382,7 @@ impl AudioSyncEffect {
             .then(|| edge_beat_color(bins, self.config));
 
         if roll == 1 {
-            let base = self.history_color(0);
+            let base = self.frame_color;
             if is_matrix {
                 self.render_single_matrix_color(pixels, width, height, base, edge_color);
             } else {
@@ -642,6 +655,12 @@ impl AudioSyncEffect {
     }
 }
 
+fn smooth_hue(current: f32, target: f32, dt: f32, tau: f32) -> f32 {
+    let shortest_delta = (target - current + 180.0).rem_euclid(360.0) - 180.0;
+    let alpha = 1.0 - (-dt / tau.max(0.01)).exp();
+    (current + shortest_delta * alpha).rem_euclid(360.0)
+}
+
 fn rainbow_hue(index: usize) -> f32 {
     (360.0 - (index.min(AUDIO_BINS - 1) as f32 * (360.0 / AUDIO_BINS as f32))).ceil()
 }
@@ -844,5 +863,69 @@ fn nonnegative_floor_to_usize(value: f32) -> usize {
         0
     } else {
         value.floor() as usize
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn effect() -> AudioSyncEffect {
+        AudioSyncEffect::new(NativeHost::default())
+    }
+
+    #[test]
+    fn hue_crosses_zero_by_the_short_arc_without_overshoot() {
+        let forward = smooth_hue(350.0, 10.0, 0.1, 0.5);
+        assert!(forward > 350.0 && forward < 360.0);
+        let reverse = smooth_hue(10.0, 350.0, 0.1, 0.5);
+        assert!(reverse > 0.0 && reverse < 10.0);
+        assert!((smooth_hue(350.0, 10.0, 100.0, 0.01) - 10.0).abs() < 0.0001);
+    }
+
+    #[test]
+    fn hue_convergence_is_independent_of_render_rate() {
+        let expected = smooth_hue(350.0, 10.0, 1.0, 0.5);
+        for fps in [30, 60, 120] {
+            let mut hue = 350.0;
+            for _ in 0..fps {
+                hue = smooth_hue(hue, 10.0, 1.0 / fps as f32, 0.5);
+            }
+            assert!((hue - expected).abs() < 0.001);
+        }
+    }
+
+    #[test]
+    fn rolling_history_moves_sixty_pixels_per_second() {
+        for fps in [30, 60, 120] {
+            let mut effect = effect();
+            let red = SkydimoRgb { r: 255, g: 0, b: 0 };
+            effect.advance_history(red, 0.0);
+            for _ in 0..fps {
+                effect.advance_history(SkydimoRgb::default(), 1.0 / fps as f32);
+            }
+            assert_eq!(effect.history_len, 61);
+            assert_eq!(effect.history_color(59).r, 0);
+            assert_eq!(effect.history_color(60).r, 255);
+        }
+    }
+
+    #[test]
+    fn silence_settles_to_black_and_optional_idle_color_uses_seconds() {
+        for fps in [30, 60, 120] {
+            let mut effect = effect();
+            effect.state.current_val = 255.0;
+            for _ in 0..fps * 4 {
+                effect.analyze_audio(&[0.0; AUDIO_BINS], 1.0 / fps as f32);
+            }
+            assert_eq!(effect.state.current_val, 0.0);
+            effect.config.silent_color = true;
+            effect.config.silent_color_value = SkydimoRgb { r: 200, g: 0, b: 0 };
+            let mut color = SkydimoRgb::default();
+            for _ in 0..fps {
+                color = effect.compute_frame_color(None, 1.0 / fps as f32);
+            }
+            assert!((i32::from(color.r) - 100).abs() <= 1);
+        }
     }
 }

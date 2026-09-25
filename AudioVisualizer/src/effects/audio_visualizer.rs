@@ -7,7 +7,6 @@ const AUDIO_BINS: usize = 256;
 const VIS_W: usize = 256;
 const VIS_H: usize = 64;
 const TOTAL_PX: usize = VIS_W * VIS_H;
-const FPS: f32 = 60.0;
 const PHASE_THIRD: f32 = std::f32::consts::TAU / 3.0;
 
 const ROW_BAR_GRAPH: usize = 0;
@@ -96,10 +95,10 @@ impl Default for AudioVisualizerConfig {
             bg_mode: PAT_ANIM_RAINBOW_SINUSOIDAL,
             fg_mode: PAT_STATIC_GREEN_YELLOW_RED,
             single_color_mode: SC_FOLLOW_FOREGROUND,
-            bg_brightness: 100.0,
+            bg_brightness: 12.0,
             anim_speed: 100.0,
             bg_timeout: 120.0,
-            reactive_bg: false,
+            reactive_bg: true,
             silent_bg: false,
             avg_size: 8,
         }
@@ -120,6 +119,7 @@ pub struct AudioVisualizerEffect {
     height: usize,
     bkgd_step: f32,
     background_timer: f32,
+    last_elapsed: Option<f64>,
     bg: Vec<SkydimoRgb>,
     fg: Vec<SkydimoRgb>,
     out: Vec<SkydimoRgb>,
@@ -142,6 +142,7 @@ impl AudioVisualizerEffect {
             height: 1,
             bkgd_step: 0.0,
             background_timer: 0.0,
+            last_elapsed: None,
             bg: vec![SkydimoRgb::default(); TOTAL_PX],
             fg: vec![SkydimoRgb::default(); TOTAL_PX],
             out: vec![SkydimoRgb::default(); TOTAL_PX],
@@ -201,69 +202,78 @@ impl AudioVisualizerEffect {
         }
     }
 
-    pub fn tick(&mut self, _elapsed_seconds: f64, pixels: &mut [SkydimoRgb]) -> i32 {
+    pub fn tick(&mut self, elapsed_seconds: f64, pixels: &mut [SkydimoRgb]) -> i32 {
+        let dt = if elapsed_seconds.is_finite() && elapsed_seconds >= 0.0 {
+            let dt = self.last_elapsed.map_or(0.0, |previous| {
+                (elapsed_seconds - previous).max(0.0)
+            });
+            self.last_elapsed = Some(elapsed_seconds);
+            // Bound invalid jumps before narrowing to f32 or multiplying speed.
+            dt.min(86_400.0) as f32
+        } else {
+            0.0
+        };
         if pixels.is_empty() {
             return 0;
         }
 
         let mut bins_buf = [0.0f32; AUDIO_BINS];
-        let Some(bin_count) = self.host.capture_audio_into(self.config.avg_size, &mut bins_buf)
+        let Some((bin_count, amplitude)) = self.host.capture_audio_into(self.config.avg_size, &mut bins_buf)
         else {
             fill_black(pixels);
             return 0;
         };
         let bins = &bins_buf[..bin_count.min(AUDIO_BINS)];
 
-        if self.bkgd_step >= 360.0 {
-            self.bkgd_step = 0.0;
-        } else if self.bkgd_step < 0.0 {
-            self.bkgd_step = 360.0;
-        }
+        self.bkgd_step = (self.bkgd_step + self.config.anim_speed * dt).rem_euclid(360.0);
+        let is_linear = (self.width == 1 || self.height == 1)
+            && !(self.width == 1 && self.height == 1)
+            && pixels.len() > 1;
+        // Linear outputs only sample the bar row. Avoid drawing 63 unused rows.
+        let render_rows = if is_linear { 1 } else { VIS_H };
 
         self.draw_pattern(
             self.config.bg_mode,
             self.config.bg_brightness,
             self.bkgd_step,
             Target::Background,
+            render_rows,
         );
         self.draw_pattern(
             self.config.fg_mode,
             100.0,
             self.bkgd_step,
             Target::Foreground,
+            render_rows,
         );
 
-        let mut brightness = bin(bins, 5);
-        self.background_timer += 60.0 / FPS;
-
-        let bg_timeout = self.config.bg_timeout;
-        if bg_timeout > 0.0 {
-            for i in 0..128 {
-                if bin(bins, 2 * i) >= 0.0001 {
-                    self.background_timer = 0.0;
-                    break;
-                }
-            }
-            if self.background_timer >= bg_timeout {
-                let max_timer = 3.0 * bg_timeout;
-                if self.background_timer >= max_timer {
-                    self.background_timer = max_timer;
-                }
-                brightness = (self.background_timer - bg_timeout) / (2.0 * bg_timeout);
-            }
+        let mut brightness = amplitude;
+        self.background_timer += dt;
+        if amplitude >= 0.0001 {
+            self.background_timer = 0.0;
         }
 
-        self.compose_spectrograph(bins, brightness);
-        self.draw_single_color_row(brightness);
-        self.bkgd_step += self.config.anim_speed / FPS;
+        let bg_timeout = self.config.bg_timeout;
+        if self.config.silent_bg && bg_timeout > 0.0 && self.background_timer >= bg_timeout {
+            let max_timer = 3.0 * bg_timeout;
+            if self.background_timer >= max_timer {
+                self.background_timer = max_timer;
+            }
+            brightness = (self.background_timer - bg_timeout) / (2.0 * bg_timeout);
+        }
+
+        self.compose_spectrograph(bins, amplitude, brightness, render_rows);
+        if !is_linear {
+            self.draw_single_color_row(amplitude);
+        }
         self.map_to_output(pixels);
         0
     }
 
-    fn draw_pattern(&mut self, pattern: i32, brightness: f32, step: f32, target: Target) {
+    fn draw_pattern(&mut self, pattern: i32, brightness: f32, step: f32, target: Target, rows: usize) {
         let target = match target {
-            Target::Background => self.bg.as_mut_slice(),
-            Target::Foreground => self.fg.as_mut_slice(),
+            Target::Background => &mut self.bg[..rows * VIS_W],
+            Target::Foreground => &mut self.fg[..rows * VIS_W],
         };
 
         match pattern {
@@ -305,7 +315,7 @@ impl AudioVisualizerEffect {
         }
     }
 
-    fn compose_spectrograph(&mut self, bins: &[f32], brightness: f32) {
+    fn compose_spectrograph(&mut self, bins: &[f32], amplitude: f32, brightness: f32, rows: usize) {
         let mode = if self.config.reactive_bg || self.config.silent_bg {
             if !self.config.silent_bg
                 || (self.config.bg_timeout > 0.0
@@ -321,7 +331,7 @@ impl AudioVisualizerEffect {
 
         for x in 0..VIS_W {
             let bin_val = bin(bins, x);
-            for y in 0..VIS_H {
+            for y in 0..rows {
                 let idx = px_idx(x, y);
                 let active = bin_val > ((VIS_H - y) as f32 / VIS_H as f32);
                 self.out[idx] = if active {
@@ -331,11 +341,10 @@ impl AudioVisualizerEffect {
                 };
             }
 
-            let amp5 = bin(bins, 5) - 0.05;
             let bar_active = if x < 128 {
-                amp5 > ((127 - x) as f32 / 128.0)
+                amplitude > ((127 - x) as f32 / 128.0)
             } else {
-                amp5 > ((x - 128) as f32 / 128.0)
+                amplitude > ((x - 128) as f32 / 128.0)
             };
             let idx = px_idx(x, ROW_BAR_GRAPH);
             self.out[idx] = if bar_active {
@@ -358,10 +367,6 @@ impl AudioVisualizerEffect {
         let mut sc_brightness = brightness;
         if self.config.single_color_mode == SC_FOLLOW_BACKGROUND {
             sc_brightness *= self.config.bg_brightness / 100.0;
-        }
-
-        if !(self.config.bg_timeout <= 0.0 || self.background_timer < self.config.bg_timeout) {
-            return;
         }
 
         if let Some(color) = single_color(self.config.single_color_mode) {
@@ -501,7 +506,7 @@ fn draw_rainbow(brightness: f32, step: f32, target: &mut [SkydimoRgb]) {
     for x in 0..VIS_W {
         let h = floor_mod_360(step + (VIS_W - x) as f32);
         let color = table[h];
-        for y in 0..VIS_H {
+        for y in 0..target.len() / VIS_W {
             target[px_idx(x, y)] = color;
         }
     }
@@ -524,7 +529,7 @@ fn draw_rainbow_sinusoidal(brightness: f32, step: f32, target: &mut [SkydimoRgb]
             },
             bright,
         );
-        for y in 0..VIS_H {
+        for y in 0..target.len() / VIS_W {
             target[px_idx(x, y)] = color;
         }
     }
@@ -532,8 +537,8 @@ fn draw_rainbow_sinusoidal(brightness: f32, step: f32, target: &mut [SkydimoRgb]
 
 fn draw_color_wheel(brightness: f32, step: f32, angles: &[f32], target: &mut [SkydimoRgb]) {
     let table = build_hsv_lut(brightness_to_255(brightness));
-    for idx in 0..TOTAL_PX {
-        target[idx] = table[floor_mod_360(step + angles[idx])];
+    for (idx, pixel) in target.iter_mut().enumerate() {
+        *pixel = table[floor_mod_360(step + angles[idx])];
     }
 }
 
@@ -546,16 +551,10 @@ fn draw_horizontal_bars(brightness: f32, colors: &[u32], target: &mut [SkydimoRg
     let num_colors = colors.len().max(1);
 
     for x in 0..VIS_W {
-        for y in 0..VIS_H {
+        for y in 0..target.len() / VIS_W {
             let ci = if y == ROW_BAR_GRAPH {
-                if x < 128 {
-                    let raw = num_colors as isize
-                        - (x as f32 * (num_colors as f32 / 128.0)).floor() as isize;
-                    raw.clamp(0, num_colors as isize - 1) as usize
-                } else {
-                    let raw = ((x - 128) as f32 * (num_colors as f32 / 128.0)).floor() as isize;
-                    raw.clamp(0, num_colors as isize - 1) as usize
-                }
+                let distance = if x < 128 { 127 - x } else { x - 128 };
+                (distance * num_colors / 128).min(num_colors - 1)
             } else {
                 let raw =
                     num_colors as isize - (y as f32 * (num_colors as f32 / 63.0)).floor() as isize;
@@ -567,32 +566,17 @@ fn draw_horizontal_bars(brightness: f32, colors: &[u32], target: &mut [SkydimoRg
 }
 
 fn setup_linear_grid(x_count: usize) -> Vec<usize> {
-    let mut x_idx = vec![0; x_count];
-    if x_count == 0 {
-        return x_idx;
-    }
-
-    if x_count.is_multiple_of(2) {
-        for (x, value) in x_idx.iter_mut().enumerate() {
-            *value = (x as f32 * (256.0 / x_count as f32) + (128.0 / x_count as f32))
-                .floor()
-                .clamp(0.0, (VIS_W - 1) as f32) as usize;
-        }
-    } else {
-        let half = x_count / 2;
-        let spacing = (256 / (x_count + 1)).max(1);
-        for (x, value) in x_idx.iter_mut().enumerate() {
-            *value = if x == half {
-                128
-            } else if x < half + 1 {
-                half + (x + 1) * spacing
-            } else {
-                half + 1 + x * spacing
-            }
-            .min(VIS_W - 1);
-        }
-    }
-    x_idx
+    // Sample each LED at its normalized cell center, for odd and even lengths.
+    // Wide integer arithmetic also keeps long strips from collapsing at x=255.
+    (0..x_count)
+        .map(|x| {
+            let mirrored = x > x_count.saturating_sub(1) / 2;
+            let sample = if mirrored { x_count - 1 - x } else { x };
+            let position = (((2 * sample as u128 + 1) * VIS_W as u128)
+                / (2 * x_count as u128)) as usize;
+            if mirrored { VIS_W - 1 - position } else { position }
+        })
+        .collect()
 }
 
 fn setup_matrix_x_grid(x_count: usize) -> Vec<usize> {
@@ -745,3 +729,7 @@ fn px_idx(x: usize, y: usize) -> usize {
 fn bin(bins: &[f32], index: usize) -> f32 {
     bins.get(index).copied().unwrap_or(0.0)
 }
+
+#[cfg(test)]
+#[path = "audio_visualizer_tests.rs"]
+mod tests;

@@ -1,3 +1,5 @@
+mod timing;
+
 mod abi;
 
 use std::ffi::{c_char, c_void};
@@ -65,6 +67,7 @@ struct RenderContext {
 }
 
 struct SwirlCirclesAudio {
+    clock: crate::timing::FrameClock,
     config: Config,
     progress: f32,
     current_level: f32,
@@ -79,6 +82,7 @@ struct SwirlCirclesAudio {
 impl SwirlCirclesAudio {
     fn new(host: NativeHost) -> Self {
         let mut effect = Self {
+            clock: crate::timing::FrameClock::default(),
             config: Config::default(),
             progress: 0.0,
             current_level: 0.0,
@@ -170,7 +174,8 @@ impl SwirlCirclesAudio {
         }
     }
 
-    fn tick(&mut self, buffer: &mut [SkydimoRgb]) {
+    fn tick(&mut self, elapsed_seconds: f64, buffer: &mut [SkydimoRgb]) {
+        let dt = self.clock.delta(elapsed_seconds);
         if buffer.is_empty() {
             return;
         }
@@ -203,6 +208,12 @@ impl SwirlCirclesAudio {
             .max(0.0);
         self.current_level = level;
 
+        self.progress = (self.progress + 0.1 * self.config.speed * dt).rem_euclid(std::f32::consts::TAU);
+        if self.config.color_mode == 0 {
+            self.hsv1.h = (self.hsv1.h + 60.0 * dt).rem_euclid(360.0);
+            self.hsv2.h = (self.hsv2.h + 60.0 * dt).rem_euclid(360.0);
+        }
+
         let width = self.width.max(1) as f32;
         let height = self.height.max(1) as f32;
         let half_width = width * 0.5;
@@ -226,11 +237,6 @@ impl SwirlCirclesAudio {
             *pixel = self.color_at(coord, render);
         }
 
-        self.progress += 0.1 * self.config.speed / 60.0;
-        if self.config.color_mode == 0 {
-            self.hsv1.h = (self.hsv1.h + 1.0).rem_euclid(360.0);
-            self.hsv2.h = (self.hsv2.h + 1.0).rem_euclid(360.0);
-        }
     }
 
     fn color_at(&self, coord: Coord, render: RenderContext) -> SkydimoRgb {
@@ -394,7 +400,7 @@ unsafe extern "C" fn swirl_update_params_json(
 
 unsafe extern "C" fn swirl_tick(
     instance: *mut c_void,
-    _elapsed_seconds: f64,
+    elapsed_seconds: f64,
     buffer: *mut SkydimoRgb,
     len: usize,
 ) -> i32 {
@@ -409,7 +415,7 @@ unsafe extern "C" fn swirl_tick(
     }
 
     let pixels = std::slice::from_raw_parts_mut(buffer, len);
-    effect.tick(pixels);
+    effect.tick(elapsed_seconds, pixels);
     0
 }
 

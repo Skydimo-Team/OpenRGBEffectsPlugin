@@ -50,7 +50,7 @@ impl NativeHost {
         }
     }
 
-    pub fn capture_audio_into(&self, avg_size: usize, out: &mut [f32]) -> Option<usize> {
+    pub fn capture_audio_into(&self, avg_size: usize, out: &mut [f32]) -> Option<(usize, f32)> {
         let capture = self.audio_capture?;
         let mut frame = SkydimoAudioFrameV1::default();
         let status = unsafe { capture(self.host_ctx, avg_size, &mut frame) };
@@ -61,7 +61,12 @@ impl NativeHost {
         let len = frame.bins.len.min(out.len());
         let bins = unsafe { std::slice::from_raw_parts(frame.bins.ptr, len) };
         out[..len].copy_from_slice(bins);
-        Some(len)
+        let amplitude = if frame.amplitude.is_finite() {
+            frame.amplitude.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        Some((len, amplitude))
     }
 
     pub fn capture_audio_amplitude(&self, avg_size: usize) -> Option<f32> {

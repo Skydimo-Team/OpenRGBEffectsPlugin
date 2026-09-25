@@ -1,3 +1,5 @@
+mod timing;
+
 mod abi;
 #[allow(dead_code)]
 mod color;

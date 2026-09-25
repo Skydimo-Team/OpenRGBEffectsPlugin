@@ -1,3 +1,5 @@
+mod timing;
+
 use std::ffi::{c_char, c_void};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::slice;
@@ -396,6 +398,7 @@ impl Default for Config {
 }
 
 struct AudioStarEffect {
+    clock: crate::timing::FrameClock,
     host: HostBridge,
     config: Config,
     time: f32,
@@ -408,6 +411,7 @@ struct AudioStarEffect {
 impl AudioStarEffect {
     fn new(host: HostBridge) -> Self {
         Self {
+            clock: crate::timing::FrameClock::default(),
             host,
             config: Config::default(),
             time: 0.0,
@@ -448,7 +452,8 @@ impl AudioStarEffect {
         }
     }
 
-    fn tick(&mut self, buffer: &mut [SkydimoRgb]) {
+    fn tick(&mut self, elapsed_seconds: f64, buffer: &mut [SkydimoRgb]) {
+        let dt = self.clock.delta(elapsed_seconds);
         if buffer.is_empty() {
             return;
         }
@@ -463,6 +468,8 @@ impl AudioStarEffect {
             fill_black(buffer);
             return;
         };
+
+        self.time = (self.time + self.config.speed * dt).rem_euclid(360.0);
 
         let palette_len = if self.config.use_album_art {
             self.host
@@ -491,7 +498,6 @@ impl AudioStarEffect {
             render_matrix(buffer, width, height, render);
         }
 
-        self.time = (self.time + self.config.speed / 60.0).rem_euclid(360.0);
     }
 }
 
@@ -1094,7 +1100,7 @@ unsafe extern "C" fn audio_star_update_params_json(
 
 unsafe extern "C" fn audio_star_tick(
     instance: *mut c_void,
-    _elapsed_seconds: f64,
+    elapsed_seconds: f64,
     buffer: *mut SkydimoRgb,
     len: usize,
 ) -> i32 {
@@ -1110,7 +1116,7 @@ unsafe extern "C" fn audio_star_tick(
         } else {
             unsafe { slice::from_raw_parts_mut(buffer, len) }
         };
-        effect.tick(out);
+        effect.tick(elapsed_seconds, out);
         0
     })))
 }

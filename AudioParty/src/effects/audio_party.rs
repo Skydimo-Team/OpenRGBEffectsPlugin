@@ -66,6 +66,7 @@ struct WeightedRgb {
 }
 
 pub struct AudioPartyEffect {
+    clock: crate::timing::FrameClock,
     host: NativeHost,
     config: AudioPartyConfig,
     state: AudioPartyState,
@@ -83,6 +84,7 @@ pub struct AudioPartyEffect {
 impl AudioPartyEffect {
     pub fn new(host: NativeHost) -> Self {
         Self {
+            clock: crate::timing::FrameClock::default(),
             host,
             config: AudioPartyConfig::default(),
             state: AudioPartyState::default(),
@@ -139,7 +141,8 @@ impl AudioPartyEffect {
         }
     }
 
-    pub fn tick(&mut self, _elapsed_seconds: f64, pixels: &mut [SkydimoRgb]) -> i32 {
+    pub fn tick(&mut self, elapsed_seconds: f64, pixels: &mut [SkydimoRgb]) -> i32 {
+        let dt = self.clock.delta(elapsed_seconds);
         if pixels.is_empty() {
             return 0;
         }
@@ -154,13 +157,13 @@ impl AudioPartyEffect {
         };
         let bins = &bins_buf[..bin_count.min(AUDIO_BINS)];
 
-        let delta = self.config.speed / 60.0;
-        let color_delta = self.config.color_speed / 60.0;
+        let delta = self.config.speed * dt;
+        let color_delta = self.config.color_speed * dt;
         self.process_zones(bins, delta, color_delta);
 
         if self.config.use_album_art {
             self.refresh_album_palette();
-            self.state.palette_time += self.config.speed / 60.0;
+            self.state.palette_time += self.config.speed * dt;
         }
 
         let width = self.width.max(1);

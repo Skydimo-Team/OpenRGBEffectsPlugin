@@ -5,7 +5,6 @@ use crate::json;
 
 const AUDIO_BINS: usize = 256;
 const ALBUM_ART_SIZE: usize = 64;
-const TARGET_FRAME_SECONDS: f32 = 1.0 / 60.0;
 const PEAK_HALF_WIDTH: f32 = 0.02;
 
 #[derive(Clone, Copy)]
@@ -66,6 +65,7 @@ struct AlbumPalette {
 }
 
 pub struct AudioVuMeterEffect {
+    clock: crate::timing::FrameClock,
     host: NativeHost,
     config: AudioVuMeterConfig,
     state: AudioVuMeterState,
@@ -77,6 +77,7 @@ pub struct AudioVuMeterEffect {
 impl AudioVuMeterEffect {
     pub fn new(host: NativeHost) -> Self {
         Self {
+            clock: crate::timing::FrameClock::default(),
             host,
             config: AudioVuMeterConfig::default(),
             state: AudioVuMeterState::default(),
@@ -121,11 +122,13 @@ impl AudioVuMeterEffect {
     }
 
     pub fn tick(&mut self, elapsed_seconds: f64, pixels: &mut [SkydimoRgb]) -> i32 {
+        let dt = self.clock.delta(elapsed_seconds);
         if pixels.is_empty() {
             return 0;
         }
 
         let Some(amplitude) = self.host.capture_audio_amplitude(self.config.avg_size) else {
+            self.state.peak_height = 0.0;
             fill_black(pixels);
             return 0;
         };
@@ -135,7 +138,6 @@ impl AudioVuMeterEffect {
         } else {
             0.0
         };
-        let dt = frame_delta(elapsed_seconds);
         self.update_peak(amp, dt);
 
         let use_palette = self.config.use_album_art
@@ -209,7 +211,7 @@ impl AudioVuMeterEffect {
 
     fn color_for(&self, amp: f32, pos: f32, use_palette: bool) -> SkydimoRgb {
         let peak = self.state.peak_height;
-        let brightness = if pos <= amp {
+        let brightness = if amp > 0.0 && pos <= amp {
             1.0
         } else if peak > 0.01 && (pos - peak).abs() < PEAK_HALF_WIDTH {
             1.0 - ((pos - peak).abs() / PEAK_HALF_WIDTH)
@@ -392,14 +394,6 @@ impl AlbumPalette {
     }
 }
 
-fn frame_delta(elapsed_seconds: f64) -> f32 {
-    if elapsed_seconds.is_finite() && elapsed_seconds > 0.0 {
-        (elapsed_seconds as f32).clamp(0.0, 0.25)
-    } else {
-        TARGET_FRAME_SECONDS
-    }
-}
-
 fn lerp_weighted(a: WeightedRgb, b: WeightedRgb, t: f32) -> SkydimoRgb {
     let inv = 1.0 - t;
     SkydimoRgb {
@@ -517,13 +511,33 @@ fn gaussian_blur(
 
 #[cfg(test)]
 mod tests {
-    use super::{art_fingerprint, frame_delta};
+    use super::{art_fingerprint, AudioVuMeterEffect};
+    use crate::host::NativeHost;
     use crate::abi::SkydimoRgb;
 
     #[test]
-    fn frame_delta_uses_fallback_for_invalid_elapsed() {
-        assert!((frame_delta(f64::NAN) - (1.0 / 60.0)).abs() < 0.0001);
-        assert!((frame_delta(0.0) - (1.0 / 60.0)).abs() < 0.0001);
+    fn silence_does_not_light_linear_endpoints_or_matrix_baseline() {
+        let host = NativeHost::default();
+        let effect = AudioVuMeterEffect::new(host);
+        let mut pixels = [SkydimoRgb { r: 255, g: 255, b: 255 }; 16];
+        effect.render_linear(&mut pixels, 0.0, false);
+        assert!(pixels.iter().all(|p| p.r == 0 && p.g == 0 && p.b == 0));
+        effect.render_matrix(&mut pixels, 4, 4, 0.0, false);
+        assert!(pixels.iter().all(|p| p.r == 0 && p.g == 0 && p.b == 0));
+    }
+
+    #[test]
+    fn peak_decay_has_the_same_duration_at_different_frame_rates() {
+        for fps in [30, 60, 120] {
+            let host = NativeHost::default();
+            let mut effect = AudioVuMeterEffect::new(host);
+            effect.config.speed = 10.0;
+            effect.state.peak_height = 1.0;
+            for _ in 0..fps {
+                effect.update_peak(0.0, 1.0 / fps as f32);
+            }
+            assert!((effect.state.peak_height - 0.5).abs() < 0.00001);
+        }
     }
 
     #[test]

@@ -144,7 +144,7 @@ local config = {
   spawnMode = 0,
   trigger = 30,
   max_bubbles = 8,
-  speed_mult = 1,
+  speed_mult = 100,
   max_expansion = 100,
   bubbles_thickness = 10,
 }
