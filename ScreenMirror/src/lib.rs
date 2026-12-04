@@ -1119,7 +1119,7 @@ fn round_to_i32(value: f32) -> i32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{border_equal, smooth_channel, BorderState, ColorPipeline, Config, SkydimoRgb};
+    use super::{border_equal, smooth_channel, BorderState, ColorPipeline, Config, NativeHost, ScreenMirrorEffect, SkydimoRgb};
 
     #[test]
     fn border_unknown_matches_only_unknown() {
@@ -1138,6 +1138,27 @@ mod tests {
     fn smoothing_moves_at_least_one_step() {
         assert_eq!(smooth_channel(0, 10, 0.01), 1);
         assert_eq!(smooth_channel(10, 0, 0.01), 9);
+    }
+
+    #[test]
+    fn fractional_gamma_and_saturation_reach_the_color_pipeline() {
+        let mut effect = ScreenMirrorEffect::new(NativeHost {
+            host_ctx: std::ptr::null_mut(), log: None, screen_capture: None,
+        });
+        let color = SkydimoRgb { r: 100, g: 70, b: 40 };
+
+        effect.update_params(r#"{"gamma":2.0,"saturation":1.0}"#);
+        let gamma_two = effect.pipeline.apply(color, effect.config.saturation).r;
+        effect.update_params(r#"{"gamma":2.5,"saturation":1.0}"#);
+        let gamma_fractional = effect.pipeline.apply(color, effect.config.saturation).r;
+        effect.update_params(r#"{"gamma":3.0,"saturation":1.0}"#);
+        let gamma_three = effect.pipeline.apply(color, effect.config.saturation).r;
+        assert!(gamma_three < gamma_fractional && gamma_fractional < gamma_two);
+
+        effect.update_params(r#"{"gamma":1.0,"saturation":1.5}"#);
+        let boosted = effect.pipeline.apply(color, effect.config.saturation);
+        assert_eq!(effect.config.saturation, 1.5);
+        assert!(boosted.r > color.r && boosted.b < color.b);
     }
 
     #[test]
